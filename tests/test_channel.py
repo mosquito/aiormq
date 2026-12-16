@@ -576,3 +576,33 @@ async def test_consumer_timeout_allows_the_same_consumer_tag(
 
         await channel.basic_cancel(consume_ok.consumer_tag)
         await channel.queue_delete(queue)
+
+
+async def test_large_publish_builds_body_frames_on_demand(monkeypatch):
+    """Marshal each chunk before constructing the next one."""
+    events = []
+
+    class TrackedBody(pamqp.body.ContentBody):
+        def __init__(self, value):
+            events.append(("create", len(value)))
+            super().__init__(value)
+
+        def marshal(self):
+            events.append(("marshal", len(self.value)))
+            return super().marshal()
+
+    monkeypatch.setattr("aiormq.channel.ContentBody", TrackedBody)
+    connection = aiormq.Connection("amqp://localhost")
+    connection.connection_tune = aiormq.spec.Connection.Tune(frame_max=4096)
+    channel = aiormq.Channel(connection, 1, publisher_confirms=False)
+    size = channel.max_content_size
+    try:
+        await channel.basic_publish(b"x" * (2 * size + 1), wait=False)
+        assert events == [
+            (action, part)
+            for part in (size, size, 1)
+            for action in ("create", "marshal")
+        ]
+    finally:
+        await channel.close()
+        await connection.close()
