@@ -19,7 +19,7 @@ import pamqp.frame
 from pamqp import commands as spec
 from pamqp.base import Frame
 from pamqp.common import FieldTable
-from pamqp.constants import REPLY_SUCCESS
+from pamqp.constants import FRAME_END, FRAME_HEADER, REPLY_SUCCESS
 from pamqp.exceptions import PAMQPException
 from pamqp.frame import FrameTypes
 from pamqp.header import ProtocolHeader
@@ -28,7 +28,7 @@ from yarl import URL
 
 from .abc import (
     AbstractChannel, AbstractConnection, ArgumentsType, ChannelFrame,
-    ExceptionType, SSLCerts, TaskType, URLorStr,
+    ExceptionType, InvalidContentHeader, SSLCerts, TaskType, URLorStr,
 )
 from .auth import AuthMechanism
 from .base import Base, task
@@ -67,7 +67,7 @@ PLATFORM = "{} {} ({} build {})".format(
 
 TimeType = float | int
 TimeoutType = TimeType | None
-ReceivedFrame = tuple[int, int, FrameTypes]
+ReceivedFrame = tuple[int, int, FrameTypes | InvalidContentHeader]
 
 
 EXCEPTION_MAPPING = MappingProxyType({
@@ -193,7 +193,7 @@ class FrameReceiver(AsyncIterable):
                     else:
                         self.started = True
 
-                    frame_type, _, frame_length = pamqp.frame.frame_parts(
+                    frame_type, channel, frame_length = pamqp.frame.frame_parts(
                         fp.getvalue(),
                     )
                     if frame_length is None:
@@ -223,10 +223,31 @@ class FrameReceiver(AsyncIterable):
                         f"Server communication error: {e!r}",
                     ) from e
 
+            data = fp.getvalue()
+
             try:
-                return pamqp.frame.unmarshal(fp.getvalue())
-            except PAMQPException as e:
-                raise InvalidFrameError(str(e)) from e
+                return pamqp.frame.unmarshal(data)
+            except Exception as e:
+                # The frame boundary is correct, so only the properties of
+                # one message are invalid. pamqp can raise other exception
+                # types for a property value that the platform rejects.
+                is_content_header = (
+                    frame_type == FRAME_HEADER and channel != 0
+                    and data[-1] == FRAME_END
+                )
+
+                if not is_content_header and not isinstance(e, PAMQPException):
+                    raise
+
+                error = InvalidFrameError(str(e))
+                error.__cause__ = e
+
+                if is_content_header:
+                    # A publisher controls these bytes. The channel of the
+                    # message handles the error, the connection stays open.
+                    return len(data), channel, InvalidContentHeader(error)
+
+                raise error from e
 
     async def __anext__(self) -> ReceivedFrame:
         return await self.get_frame()
@@ -523,6 +544,10 @@ class Connection(Base, AbstractConnection):
 
         _, _, frame = await frame_receiver.get_frame()
 
+        if isinstance(frame, InvalidContentHeader):
+            # No channel is open during the handshake.
+            raise frame.error
+
         if request.synchronous and frame.name not in request.valid_responses:
             raise InvalidFrameError(
                 f"Expected one of {request.valid_responses!r}, got {frame!r}",
@@ -565,9 +590,15 @@ class Connection(Base, AbstractConnection):
             writer.write(protocol_header.marshal())
 
             try:
-                _, _, frame = await frame_receiver.get_frame()
+                _, _, received = await frame_receiver.get_frame()
             except EOFError as e:
                 raise IncompatibleProtocolError(*e.args) from e
+
+            if isinstance(received, InvalidContentHeader):
+                # No channel is open during the handshake.
+                raise received.error
+
+            frame = received
 
             if not isinstance(frame, spec.Connection.Start):
                 raise InvalidFrameError(

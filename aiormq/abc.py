@@ -161,6 +161,17 @@ class FrameReceived:
     frame: str
 
 
+@dataclasses.dataclass(frozen=True)
+class InvalidContentHeader:
+    """Replace a content header frame that pamqp cannot decode.
+
+    The frame receiver gives this object to the channel of the message.
+    The channel rejects the message and closes itself with ``error``.
+    """
+
+    error: Exception
+
+
 URLorStr = URL | str
 DrainResult = Awaitable[None]
 TimeoutType = float | int | None
@@ -853,6 +864,7 @@ __all__ = (
     "ConsumerCancelCallback",
     "CoroutineType", "DeliveredMessage", "DrainResult", "ExceptionType",
     "FieldArray", "FieldTable", "FieldValue", "FrameReceived", "FrameType",
-    "GetResultType", "ReturnCallback", "RpcReturnType", "SSLCerts",
-    "TaskType", "TaskWrapper", "TimeoutType", "URLorStr",
+    "GetResultType", "InvalidContentHeader", "ReturnCallback",
+    "RpcReturnType", "SSLCerts", "TaskType", "TaskWrapper", "TimeoutType",
+    "URLorStr",
 )
