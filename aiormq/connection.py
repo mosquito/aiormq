@@ -404,7 +404,7 @@ class Connection(Base, AbstractConnection):
             cadata=self._parse_ca_data(self.url.query.get("cadata")),
             key=self.url.query.get("keyfile"),
             cert=self.url.query.get("certfile"),
-            verify=self.url.query.get("no_verify_ssl", "0") == "0",
+            verify=not parse_bool(self.url.query.get("no_verify_ssl", "0")),
         )
 
         self.started = False
