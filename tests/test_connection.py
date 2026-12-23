@@ -507,6 +507,22 @@ async def test_connection_urls_vhosts(url, vhost, event_loop):
     assert aiormq.Connection(url, loop=event_loop).vhost == vhost
 
 
+@pytest.mark.parametrize(
+    "value,verify", [
+        (None, True), ("0", True), ("false", True), ("False", True),
+        ("no", True), ("off", True), ("", True),
+        ("1", False), ("true", False), ("True", False), ("yes", False),
+        ("on", False),
+    ],
+)
+async def test_no_verify_ssl_values(event_loop, value, verify):
+    url = URL("amqps://localhost/")
+    if value is not None:
+        url = url.update_query(no_verify_ssl=value)
+    connection = aiormq.Connection(url, loop=event_loop)
+    assert connection.ssl_certs.verify is verify
+
+
 async def test_update_secret(amqp_connection, amqp_url: URL):
     respone = await amqp_connection.update_secret(
         amqp_url.password, timeout=1,
