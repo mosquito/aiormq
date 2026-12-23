@@ -88,6 +88,8 @@ class Returning(asyncio.Future):
 
 
 ConfirmationType = asyncio.Future | Returning
+# message_id, exchange, routing_key
+ReturnKey = tuple[str, str, str]
 
 
 class Channel(Base, AbstractChannel):
@@ -116,7 +118,11 @@ class Channel(Base, AbstractChannel):
 
         self.consumers: dict[str, ConsumerCallback] = {}
         self.confirmations = OrderedDict()
-        self.message_id_delivery_tag: dict[str, int] = dict()
+        # Delivery tags of the messages which the broker can return. Messages
+        # with the same key are returned in the order of publication.
+        self.message_id_delivery_tag: dict[
+            ReturnKey, dict[int, None]
+        ] = dict()
 
         self.delivery_tag = 0
 
@@ -519,11 +525,17 @@ class Channel(Base, AbstractChannel):
             log.error("message_id if None on returned message %r", message)
             return
 
-        delivery_tag = self.message_id_delivery_tag.get(message_id)
+        return_key = (
+            message_id, frame.exchange, str(frame.routing_key or ""),
+        )
+        delivery_tags = self.message_id_delivery_tag.get(return_key)
 
-        if delivery_tag is None:  # pragma: nocover
+        if not delivery_tags:  # pragma: nocover
             log.error("Unhandled message %r returning", message)
             return
+
+        delivery_tag = next(iter(delivery_tags))
+        self._forget_returnable(return_key, delivery_tag)
 
         confirmation = self.confirmations.pop(delivery_tag, None)
         if confirmation is None:  # pragma: nocover
@@ -543,6 +555,14 @@ class Channel(Base, AbstractChannel):
                 log.exception("Unhandled return callback exception")
 
         confirmation.set_result(message)
+
+    def _forget_returnable(self, key: ReturnKey, delivery_tag: int) -> None:
+        delivery_tags = self.message_id_delivery_tag.get(key)
+        if delivery_tags is None:
+            return
+        delivery_tags.pop(delivery_tag, None)
+        if not delivery_tags:
+            del self.message_id_delivery_tag[key]
 
     def _confirm_delivery(
         self, delivery_tag: int | None,
@@ -943,7 +963,10 @@ class Channel(Base, AbstractChannel):
             async with self.lock:
                 self.delivery_tag += 1
                 delivery_tag = self.delivery_tag
-                message_id = content_header.properties.message_id
+                return_key = (
+                    str(content_header.properties.message_id),
+                    exchange, routing_key,
+                )
                 drain_future: asyncio.Future | None = None
                 sent = False
 
@@ -951,13 +974,10 @@ class Channel(Base, AbstractChannel):
                     if self.publisher_confirms:
                         confirmation = self.create_future()
                         self.confirmations[delivery_tag] = confirmation
-                        self.message_id_delivery_tag[message_id] = delivery_tag
-
-                        def forget_message_id(_: asyncio.Future) -> None:
-                            if self.message_id_delivery_tag.get(
-                                message_id,
-                            ) == delivery_tag:
-                                self.message_id_delivery_tag.pop(message_id)
+                        if mandatory or immediate:
+                            self.message_id_delivery_tag.setdefault(
+                                return_key, {},
+                            )[delivery_tag] = None
 
                     body_frames: list[FrameType | ContentBody]
                     body_frames = [publish_frame, content_header]
@@ -973,7 +993,11 @@ class Channel(Base, AbstractChannel):
                     )
                     sent = True
                     if confirmation is not None:
-                        confirmation.add_done_callback(forget_message_id)
+                        confirmation.add_done_callback(
+                            lambda _: self._forget_returnable(
+                                return_key, delivery_tag,
+                            ),
+                        )
 
                     if drain_future is not None:
                         await drain_future
@@ -983,10 +1007,7 @@ class Channel(Base, AbstractChannel):
                         # sequence number while still holding the lock.
                         self.delivery_tag -= 1
                         self.confirmations.pop(delivery_tag, None)
-                        if self.message_id_delivery_tag.get(
-                            message_id,
-                        ) == delivery_tag:
-                            self.message_id_delivery_tag.pop(message_id)
+                        self._forget_returnable(return_key, delivery_tag)
                         if confirmation is not None:
                             confirmation.cancel()
                     if drain_future is not None:
