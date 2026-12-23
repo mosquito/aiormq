@@ -790,16 +790,24 @@ class Channel(Base, AbstractChannel):
 
         self.consumers[consumer_tag] = awaitable(consumer_callback)
 
-        return await self.rpc(
-            spec.Basic.Consume(
-                queue=queue,
-                no_ack=no_ack,
-                exclusive=exclusive,
-                consumer_tag=consumer_tag,
-                arguments=arguments,
-            ),
-            timeout=timeout,
-        )
+        try:
+            return await self.rpc(
+                spec.Basic.Consume(
+                    queue=queue,
+                    no_ack=no_ack,
+                    exclusive=exclusive,
+                    consumer_tag=consumer_tag,
+                    arguments=arguments,
+                ),
+                timeout=timeout,
+            )
+        except Exception:
+            # The channel stays open when the frame was not sent, so the tag
+            # can be used again. After a timeout the channel is closing, but
+            # the broker can still have the consumer and deliver messages.
+            if not self.__close_event.is_set():
+                self.consumers.pop(consumer_tag, None)
+            raise
 
     async def __send_and_drain(self, frame: Frame, *, wait: bool) -> None:
         drain_future = self.create_future() if wait else None
