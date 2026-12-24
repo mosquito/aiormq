@@ -590,9 +590,24 @@ class Channel(Base, AbstractChannel):
         getter.set_result((frame, message))
         return
 
+    def _run_return_callbacks(self, message: DeliveredMessage) -> None:
+        # A callback can change the set
+        for cb in tuple(self.on_return_callbacks):
+            # noinspection PyBroadException
+            try:
+                cb(message)
+            except Exception:
+                log.exception("Unhandled return callback exception")
+
     async def _on_return_frame(self, frame: spec.Basic.Return) -> None:
         header: ContentHeader = await self.__get_content_header(frame)
         message = await self._read_content(frame, header)
+
+        if not self.publisher_confirms:
+            # No call waits for this message, only the callbacks can get it.
+            self._run_return_callbacks(message)
+            return
+
         message_id = message.header.properties.message_id
 
         if message_id is None:
@@ -615,12 +630,7 @@ class Channel(Base, AbstractChannel):
             confirmation.set_exception(PublishError(message, frame))
             return
 
-        for cb in self.on_return_callbacks:
-            # noinspection PyBroadException
-            try:
-                cb(message)
-            except Exception:
-                log.exception("Unhandled return callback exception")
+        self._run_return_callbacks(message)
 
         confirmation.set_result(message)
 
