@@ -1,10 +1,9 @@
 import asyncio
-import io
 import logging
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, suppress
-from functools import partial, wraps
+from functools import wraps
 from io import BytesIO
 from random import getrandbits
 from types import MappingProxyType
@@ -950,16 +949,22 @@ class Channel(Base, AbstractChannel):
             wait=wait,
         )
 
-    def _split_body(self, body: bytes) -> list[ContentBody]:
+    def _publish_frames(
+        self, publish: spec.Basic.Publish, header: ContentHeader, body: bytes,
+    ) -> Iterator[FrameType]:
+        """Let the marshaller consume one body chunk at a time."""
+        yield publish
+        yield header
         if not body:
-            return []
+            return
 
-        if len(body) < self.max_content_size:
-            return [ContentBody(body)]
+        if len(body) <= self.max_content_size:
+            yield ContentBody(body)
+            return
 
-        with io.BytesIO(body) as fp:
-            reader = partial(fp.read, self.max_content_size)
-            return list(map(ContentBody, iter(reader, b"")))
+        with BytesIO(body) as fp:
+            while chunk := fp.read(self.max_content_size):
+                yield ContentBody(chunk)
 
     @asynccontextmanager
     async def _raise_on_channel_close(self) -> AsyncGenerator[None, None]:
@@ -1045,14 +1050,12 @@ class Channel(Base, AbstractChannel):
                             ) == delivery_tag:
                                 self.message_id_delivery_tag.pop(message_id)
 
-                    body_frames: list[FrameType | ContentBody]
-                    body_frames = [publish_frame, content_header]
-                    body_frames += self._split_body(body)
-
                     drain_future = self.create_future() if wait else None
                     await self.write_queue.put(
                         ChannelFrame.marshall(
-                            frames=body_frames,
+                            frames=self._publish_frames(
+                                publish_frame, content_header, body,
+                            ),
                             channel_number=self.number,
                             drain_future=drain_future,
                         ),
