@@ -887,6 +887,20 @@ class Channel(Base, AbstractChannel):
             timeout=timeout,
         )
 
+    def _check_not_closed_while_writing(self) -> None:
+        """Raise if the channel closed while a frame waited for the queue.
+
+        After a connection loss the queue only releases the waiting calls,
+        nobody sends their frames.
+        """
+        if not self.is_closed:
+            return
+        if not self._closing.cancelled():
+            exc = self._closing.exception()
+            if isinstance(exc, Exception):
+                raise exc
+        raise ChannelInvalidStateError("%r closed" % self)
+
     async def __send_and_drain(self, frame: Frame, *, wait: bool) -> None:
         drain_future = self.create_future() if wait else None
 
@@ -898,6 +912,7 @@ class Channel(Base, AbstractChannel):
                     drain_future=drain_future,
                 ),
             )
+            self._check_not_closed_while_writing()
         except BaseException:
             if drain_future is not None:
                 drain_future.cancel()
@@ -1057,6 +1072,7 @@ class Channel(Base, AbstractChannel):
                             drain_future=drain_future,
                         ),
                     )
+                    self._check_not_closed_while_writing()
                     sent = True
                     if confirmation is not None:
                         confirmation.add_done_callback(forget_message_id)

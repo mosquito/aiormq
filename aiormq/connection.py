@@ -970,6 +970,16 @@ class Connection(Base, AbstractConnection):
         else:
             self._closing.set_exception(exc)
 
+    async def _cancel_tasks(self, exc: ExceptionType | None = None) -> None:
+        await super()._cancel_tasks(exc)
+
+        # The writer is stopped, so nobody reads the queue. Release the calls
+        # which wait for a place in it, they get their futures rejected.
+        while not self.write_queue.empty():
+            self.write_queue.get_nowait()
+            # Let the released call put its frame
+            await asyncio.sleep(0)
+
     @property
     def server_capabilities(self) -> ArgumentsType:
         return self.server_properties["capabilities"]   # type: ignore
@@ -1062,6 +1072,9 @@ class Connection(Base, AbstractConnection):
         self, new_secret: str, *,
         reason: str = "", timeout: TimeoutType = None,
     ) -> spec.Connection.UpdateSecretOk:
+        if self.is_closed:
+            raise RuntimeError("%r closed" % self)
+
         channel_frame = ChannelFrame.marshall(
             channel_number=0,
             frames=[
@@ -1074,9 +1087,9 @@ class Connection(Base, AbstractConnection):
         countdown = Countdown(timeout)
 
         async with countdown.enter_context(self.__update_secret_lock):
-            self.__update_secret_future = self.loop.create_future()
-            await self.write_queue.put(channel_frame)
+            self.__update_secret_future = self.create_future()
             try:
+                await countdown(self.write_queue.put(channel_frame))
                 response: spec.Connection.UpdateSecretOk = (
                     await countdown(self.__update_secret_future)
                 )
