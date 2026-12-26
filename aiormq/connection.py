@@ -854,6 +854,11 @@ class Connection(Base, AbstractConnection):
 
     @property
     def is_connection_was_stuck(self) -> bool:
+        # Without heartbeats an idle broker sends nothing, this is no failure
+        return bool(self.heartbeat_timeout) and self.__is_silent
+
+    @property
+    def __is_silent(self) -> bool:
         delay = self.loop.time() - self.__last_frame_time
         return delay > self.__heartbeat_grace_timeout
 
@@ -960,8 +965,35 @@ class Connection(Base, AbstractConnection):
             if self.is_connection_was_stuck:
                 # The peer cannot complete the TLS shutdown handshake.
                 writer.transport.abort()
+            elif (
+                self.__is_silent
+                # A TLS transport has its own shutdown timeout
+                and writer.get_extra_info("ssl_object") is None
+            ):
+                # Must be finished even when close() is cancelled
+                await asyncio.shield(
+                    self.loop.create_task(self.__flush_writer(writer)),
+                )
             with suppress(OSError, RuntimeError):
                 await writer.wait_closed()
+
+    async def __flush_writer(self, writer: asyncio.StreamWriter) -> None:
+        """Wait for the transport. Abort it when the peer stops reading."""
+        with suppress(OSError, RuntimeError):
+            buffer_size = writer.transport.get_write_buffer_size()
+            waiter = asyncio.ensure_future(writer.wait_closed())
+
+            while not waiter.done():
+                await asyncio.wait(
+                    [waiter], timeout=self.__heartbeat_grace_timeout,
+                )
+                previous_size = buffer_size
+                buffer_size = writer.transport.get_write_buffer_size()
+                if not waiter.done() and buffer_size >= previous_size:
+                    writer.transport.abort()
+                    break
+
+            await waiter
 
     @staticmethod
     def __check_writer(writer: asyncio.StreamWriter) -> bool:
