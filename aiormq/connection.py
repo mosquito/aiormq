@@ -430,6 +430,8 @@ class Connection(Base, AbstractConnection):
 
         self.started = False
         self.channels = {}
+        # Channel numbers whose Channel.Close-Ok is not in the write queue yet
+        self.__close_confirmations: dict[int, asyncio.Event] = {}
         self.write_queue = asyncio.Queue(
             maxsize=self.FRAME_BUFFER_SIZE,
         )
@@ -733,6 +735,28 @@ class Connection(Base, AbstractConnection):
     ) -> None:
         self.channels.pop(0, None)
 
+    async def __confirm_channel_close(
+        self, channel: AbstractChannel, confirmed: asyncio.Event,
+    ) -> None:
+        """Answer a broker Channel.Close with Channel.Close-Ok.
+
+        After Channel.Close-Ok the broker accepts only Channel.Open for this
+        number, any other frame is a connection error. Therefore wait until
+        the closed channel has no more frames to write.
+        """
+        try:
+            await channel.wait_last_write()
+            await self.write_queue.put(
+                ChannelFrame.marshall(
+                    channel_number=channel.number,
+                    frames=[spec.Channel.CloseOk()],
+                ),
+            )
+        finally:
+            confirmed.set()
+            if self.__close_confirmations.get(channel.number) is confirmed:
+                del self.__close_confirmations[channel.number]
+
     async def __handle_channel_update_secret_ok(
         self, frame: spec.Connection.UpdateSecretOk,
     ) -> None:
@@ -809,6 +833,14 @@ class Connection(Base, AbstractConnection):
                     # The broker confirmed the close. The number is free
                     # even when the channel object is already closed.
                     self.channels.pop(channel, None)
+
+                if isinstance(frame, spec.Channel.Close):
+                    # A new channel with this number waits for this event.
+                    confirmed = asyncio.Event()
+                    self.__close_confirmations[channel] = confirmed
+                    self.create_task(
+                        self.__confirm_channel_close(ch, confirmed),
+                    )
 
                 await ch.frames.put((weight, frame))
         except asyncio.CancelledError:
@@ -1036,7 +1068,11 @@ class Connection(Base, AbstractConnection):
                 if self.channels:
                     self.last_channel = max(self.channels.keys())
 
-                while self.last_channel in self.channels.keys():
+                # A number is in use until its Channel.Close-Ok is written
+                while (
+                    self.last_channel in self.channels or
+                    self.last_channel in self.__close_confirmations
+                ):
                     self.last_channel += 1
 
                     if self.last_channel > 65535:
@@ -1061,6 +1097,18 @@ class Connection(Base, AbstractConnection):
         )
 
         self.channels[channel_number] = channel
+
+        confirmation = self.__close_confirmations.get(channel_number)
+        if confirmation is not None:
+            # Channel.Open must not overtake Channel.Close-Ok of the previous
+            # channel with this number.
+            countdown = Countdown(timeout)
+            try:
+                await countdown(confirmation.wait())
+                timeout = countdown.get_timeout()
+            except BaseException:
+                channel._close_locally()
+                raise
 
         # Keep the number until the broker confirms that the channel is closed.
         # Release the number immediately if Channel.Open was not sent.

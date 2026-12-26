@@ -308,6 +308,10 @@ class AbstractChannel(AbstractBase):
     def closing(self) -> asyncio.Future:
         raise NotImplementedError
 
+    async def wait_last_write(self) -> None:
+        """Wait until the channel is closed and will not write any frame."""
+        raise NotImplementedError
+
     @abstractmethod
     async def open(self) -> spec.Channel.OpenOk:
         pass

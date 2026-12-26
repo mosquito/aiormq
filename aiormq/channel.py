@@ -3,7 +3,7 @@ import io
 import logging
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Callable, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from functools import partial, wraps
 from io import BytesIO
 from random import getrandbits
@@ -146,6 +146,10 @@ class Channel(Base, AbstractChannel):
             maxsize=frame_buffer or 0,
         )
         self.write_queue = connector.write_queue
+        # Calls which wait for a place in the write queue
+        self.__pending_writes = 0
+        self.__no_pending_writes = asyncio.Event()
+        self.__no_pending_writes.set()
         self.on_return_raises = on_return_raises
         self.on_return_callbacks: set[ReturnCallback] = set()
         self.on_consumer_cancel_callbacks: set[
@@ -192,6 +196,21 @@ class Channel(Base, AbstractChannel):
         weight, frame = await self.frames.get()
         self.frames.task_done()
         return frame
+
+    async def _write(self, channel_frame: ChannelFrame) -> None:
+        self.__pending_writes += 1
+        self.__no_pending_writes.clear()
+        try:
+            await self.write_queue.put(channel_frame)
+        finally:
+            self.__pending_writes -= 1
+            if not self.__pending_writes:
+                self.__no_pending_writes.set()
+
+    async def wait_last_write(self) -> None:
+        """Wait until the channel is closed and will not write any frame."""
+        await asyncio.wait([self.closing])
+        await self.__no_pending_writes.wait()
 
     def __str__(self) -> str:
         return str(self.number)
@@ -329,7 +348,7 @@ class Channel(Base, AbstractChannel):
 
             try:
                 await countdown(
-                    self.write_queue.put(
+                    self._write(
                         ChannelFrame.marshall(
                             channel_number=self.number,
                             frames=[frame],
@@ -382,7 +401,7 @@ class Channel(Base, AbstractChannel):
             "Closing channel %r because RPC call %s cancelled", self, frame,
         )
 
-        await self.write_queue.put(
+        await self._write(
             ChannelFrame.marshall(
                 channel_number=self.number,
                 frames=[
@@ -695,7 +714,7 @@ class Channel(Base, AbstractChannel):
             # The queue is a FIFO shared with the connection writer, so a
             # callback that consumes again with the same tag reaches the
             # broker after this answer.
-            await self.write_queue.put(
+            await self._write(
                 ChannelFrame.marshall(
                     channel_number=self.number,
                     frames=[
@@ -722,13 +741,7 @@ class Channel(Base, AbstractChannel):
     async def _on_close_frame(self, frame: spec.Channel.Close) -> None:
         exc: BaseException = exception_by_code(frame)
         self._close_exception = exc
-        with suppress(asyncio.QueueFull):
-            self.write_queue.put_nowait(
-                ChannelFrame.marshall(
-                    channel_number=self.number,
-                    frames=[spec.Channel.CloseOk()],
-                ),
-            )
+        # The connection sends Channel.Close-Ok when this channel is closed.
         self.__close_event.set()
         raise exc
 
@@ -905,7 +918,7 @@ class Channel(Base, AbstractChannel):
         drain_future = self.create_future() if wait else None
 
         try:
-            await self.write_queue.put(
+            await self._write(
                 ChannelFrame.marshall(
                     frames=[frame],
                     channel_number=self.number,
@@ -1065,7 +1078,7 @@ class Channel(Base, AbstractChannel):
                     body_frames += self._split_body(body)
 
                     drain_future = self.create_future() if wait else None
-                    await self.write_queue.put(
+                    await self._write(
                         ChannelFrame.marshall(
                             frames=body_frames,
                             channel_number=self.number,
